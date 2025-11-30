@@ -1,0 +1,431 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Food Logger</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta name="theme-color" content="#ffffff" />
+
+  <!-- PWA manifest -->
+  <link rel="manifest" href="manifest.webmanifest" />
+
+  <style>
+    body {
+      font-family: -apple-system, system-ui, sans-serif;
+      padding: 16px;
+      margin: 0;
+      background: #f5f5f7;
+    }
+    h1, h2, h3 {
+      margin-top: 0.5rem;
+    }
+    .card {
+      background: #fff;
+      border-radius: 12px;
+      padding: 16px;
+      margin-bottom: 16px;
+      box-shadow: 0 2px 6px rgba(0,0,0,0.06);
+    }
+    input, button {
+      font-size: 16px;
+      padding: 10px;
+      border-radius: 8px;
+      border: 1px solid #ddd;
+      width: 100%;
+      box-sizing: border-box;
+      margin-bottom: 10px;
+    }
+    button {
+      border: none;
+      cursor: pointer;
+    }
+    button.primary {
+      background: #007aff;
+      color: white;
+    }
+    button.secondary {
+      background: #eee;
+    }
+    .food-item, .log-entry {
+      padding: 8px 0;
+      border-bottom: 1px solid #eee;
+    }
+    .food-item:last-child, .log-entry:last-child {
+      border-bottom: none;
+    }
+    .pill {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: #f0f0f5;
+      font-size: 12px;
+      margin-right: 4px;
+    }
+    #video {
+      width: 100%;
+      max-height: 320px;
+      border-radius: 12px;
+      background: #000;
+      display: none;
+    }
+    .status {
+      font-size: 14px;
+      color: #555;
+      margin-top: 4px;
+    }
+    .totals-row span {
+      display: block;
+      margin-bottom: 4px;
+    }
+    .target-ok {
+      color: #0a8a00;
+    }
+    .target-over {
+      color: #c0392b;
+    }
+  </style>
+</head>
+<body>
+  <h1>Food Logger</h1>
+
+  <!-- Daily target card -->
+  <div class="card">
+    <h2>Daily Target</h2>
+    <label for="targetCalories">Calorie target (kcal)</label>
+    <input id="targetCalories" type="number" placeholder="e.g. 2200" />
+    <button class="primary" id="saveTargetBtn">Save target</button>
+    <div id="targetStatus" class="status"></div>
+  </div>
+
+  <!-- Search card -->
+  <div class="card">
+    <h2>Search Food</h2>
+    <input id="search" placeholder="e.g. chicken breast" />
+    <button class="primary" id="searchBtn">Search</button>
+    <small class="status">
+      Uses USDA FoodData Central – you’ll need an API key.
+    </small>
+    <div id="results"></div>
+  </div>
+
+  <!-- Barcode scanner card -->
+  <div class="card">
+    <h2>Scan Barcode</h2>
+    <button class="primary" id="startScanBtn">Start barcode scan</button>
+    <button class="secondary" id="stopScanBtn" style="display:none;">Stop scan</button>
+    <video id="video" playsinline></video>
+    <div id="scanStatus" class="status"></div>
+    <small class="status">
+      Uses your camera + BarcodeDetector. Not all browsers support this yet.
+    </small>
+  </div>
+
+  <!-- Log + totals -->
+  <div class="card">
+    <h2>Today's Log</h2>
+    <div id="log"></div>
+  </div>
+
+  <div class="card">
+    <h2>Totals</h2>
+    <div class="totals-row">
+      <span><strong>Calories:</strong> <span id="tcal">0</span> kcal</span>
+      <span><strong>Protein:</strong> <span id="tpro">0</span> g</span>
+      <span><strong>Carbs:</strong> <span id="tcarb">0</span> g</span>
+      <span><strong>Fat:</strong> <span id="tfat">0</span> g</span>
+    </div>
+    <div id="targetSummary" class="status"></div>
+  </div>
+
+  <script>
+    // ========= CONFIG =========
+    const USDA_API_KEY = "YOUR_USDA_API_KEY_HERE"; // <--- put your key here
+    const LOG_KEY = "foodLog_v2";
+    const TARGET_KEY = "calorieTarget";
+
+    // ========= STATE =========
+    let log = JSON.parse(localStorage.getItem(LOG_KEY) || "[]");
+    let targetCalories = parseFloat(localStorage.getItem(TARGET_KEY) || "0");
+
+    // Barcode scanning state
+    let videoStream = null;
+    let scanning = false;
+    let barcodeDetector = null;
+
+    // ========= INIT =========
+    document.addEventListener("DOMContentLoaded", () => {
+      // Buttons
+      document.getElementById("searchBtn").addEventListener("click", searchFood);
+      document.getElementById("saveTargetBtn").addEventListener("click", saveTarget);
+      document.getElementById("startScanBtn").addEventListener("click", startScan);
+      document.getElementById("stopScanBtn").addEventListener("click", stopScan);
+
+      // Load existing target
+      if (targetCalories > 0) {
+        document.getElementById("targetCalories").value = targetCalories;
+        document.getElementById("targetStatus").textContent = `Current target: ${targetCalories} kcal`;
+      }
+
+      updateTotals();
+
+      // PWA: register service worker
+      if ("serviceWorker" in navigator) {
+        navigator.serviceWorker.register("sw.js").catch(err => {
+          console.warn("Service worker registration failed:", err);
+        });
+      }
+
+      // Prepare BarcodeDetector if available
+      if ("BarcodeDetector" in window) {
+        barcodeDetector = new BarcodeDetector({
+          formats: ["ean_13","ean_8","upc_a","upc_e"]
+        });
+      } else {
+        document.getElementById("scanStatus").textContent =
+          "BarcodeDetector not supported on this device. You can still use search.";
+      }
+    });
+
+    // ========= DAILY TARGET =========
+    function saveTarget() {
+      const input = document.getElementById("targetCalories");
+      const value = parseFloat(input.value);
+      if (isNaN(value) || value <= 0) {
+        alert("Please enter a valid number for your calorie target.");
+        return;
+      }
+      targetCalories = value;
+      localStorage.setItem(TARGET_KEY, String(targetCalories));
+      document.getElementById("targetStatus").textContent =
+        `Current target: ${targetCalories} kcal`;
+      updateTotals();
+    }
+
+    // ========= SEARCH (USDA) =========
+    function searchFood() {
+      const q = document.getElementById("search").value.trim();
+      if (!q) return;
+
+      if (!USDA_API_KEY || USDA_API_KEY === "YOUR_USDA_API_KEY_HERE") {
+        alert("Please add your USDA API key in the code (USDA_API_KEY).");
+        return;
+      }
+
+      const resultsDiv = document.getElementById("results");
+      resultsDiv.innerHTML = "<div class='status'>Searching...</div>";
+
+      fetch(`https://api.nal.usda.gov/fdc/v1/foods/search?query=${encodeURIComponent(q)}&api_key=${USDA_API_KEY}`)
+        .then(r => r.json())
+        .then(data => {
+          resultsDiv.innerHTML = "";
+          (data.foods || []).slice(0, 10).forEach(f => {
+            const nutrients = getUsdaNutrients(f.foodNutrients || []);
+            const item = document.createElement("div");
+            item.className = "food-item";
+            item.innerHTML = `
+              <strong>${f.description}</strong>
+              <div>
+                <span class="pill">${nutrients.calories} kcal</span>
+                <span class="pill">P ${nutrients.protein} g</span>
+                <span class="pill">C ${nutrients.carbs} g</span>
+                <span class="pill">F ${nutrients.fat} g</span>
+              </div>
+            `;
+            const btn = document.createElement("button");
+            btn.textContent = "Add to log";
+            btn.className = "primary";
+            btn.onclick = () =>
+              addToLog({
+                name: f.description,
+                source: "USDA",
+                ...nutrients
+              });
+            item.appendChild(btn);
+            resultsDiv.appendChild(item);
+          });
+
+          if (!data.foods || data.foods.length === 0) {
+            resultsDiv.innerHTML = "<div class='status'>No results found.</div>";
+          }
+        })
+        .catch(err => {
+          console.error(err);
+          resultsDiv.innerHTML = "<div class='status'>Error fetching results.</div>";
+        });
+    }
+
+    function getUsdaNutrients(arr) {
+      const out = { calories: 0, protein: 0, carbs: 0, fat: 0 };
+      arr.forEach(n => {
+        const name = (n.nutrientName || "").toLowerCase();
+        if (name.includes("energy")) out.calories = n.value || 0;
+        if (name.includes("protein")) out.protein = n.value || 0;
+        if (name.includes("carbohydrate")) out.carbs = n.value || 0;
+        if (name.includes("total lipid")) out.fat = n.value || 0;
+      });
+      return out;
+    }
+
+    // ========= BARCODE SCANNING =========
+    async function startScan() {
+      if (!barcodeDetector) {
+        alert("BarcodeDetector not supported on this device/browser.");
+        return;
+      }
+      const video = document.getElementById("video");
+      const scanStatus = document.getElementById("scanStatus");
+
+      try {
+        videoStream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: "environment" }
+        });
+        video.srcObject = videoStream;
+        video.style.display = "block";
+        document.getElementById("startScanBtn").style.display = "none";
+        document.getElementById("stopScanBtn").style.display = "inline-block";
+        scanStatus.textContent = "Point the camera at a barcode...";
+        scanning = true;
+        video.play();
+        requestAnimationFrame(scanFrame);
+      } catch (err) {
+        console.error(err);
+        scanStatus.textContent = "Unable to access camera.";
+      }
+    }
+
+    function stopScan() {
+      scanning = false;
+      const video = document.getElementById("video");
+      video.style.display = "none";
+      document.getElementById("startScanBtn").style.display = "inline-block";
+      document.getElementById("stopScanBtn").style.display = "none";
+      document.getElementById("scanStatus").textContent = "";
+
+      if (videoStream) {
+        videoStream.getTracks().forEach(t => t.stop());
+        videoStream = null;
+      }
+    }
+
+    async function scanFrame() {
+      if (!scanning || !barcodeDetector) return;
+      const video = document.getElementById("video");
+      if (video.readyState !== HTMLMediaElement.HAVE_ENOUGH_DATA) {
+        requestAnimationFrame(scanFrame);
+        return;
+      }
+
+      const canvas = document.createElement("canvas");
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      const ctx = canvas.getContext("2d");
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+      try {
+        const barcodes = await barcodeDetector.detect(canvas);
+        if (barcodes.length > 0) {
+          const code = barcodes[0].rawValue;
+          document.getElementById("scanStatus").textContent = `Detected barcode: ${code}. Looking up...`;
+          scanning = false;
+          lookupBarcode(code);
+          stopScan();
+          return;
+        }
+      } catch (err) {
+        console.error("Barcode detect error:", err);
+      }
+
+      if (scanning) requestAnimationFrame(scanFrame);
+    }
+
+    // Lookup barcode via OpenFoodFacts
+    function lookupBarcode(code) {
+      const scanStatus = document.getElementById("scanStatus");
+      scanStatus.textContent = `Found barcode: ${code}. Fetching nutrition...`;
+
+      fetch(`https://world.openfoodfacts.org/api/v0/product/${encodeURIComponent(code)}.json`)
+        .then(r => r.json())
+        .then(data => {
+          if (data.status !== 1 || !data.product) {
+            scanStatus.textContent = "No product found for this barcode.";
+            return;
+          }
+          const p = data.product;
+          const n = p.nutriments || {};
+          // OpenFoodFacts often gives 'energy-kcal_100g'
+          const nutrients = {
+            calories: n["energy-kcal_100g"] || n["energy-kcal"] || 0,
+            protein: n.proteins_100g || 0,
+            carbs: n.carbohydrates_100g || 0,
+            fat: n.fat_100g || 0
+          };
+
+          const name = p.product_name || "Scanned product";
+
+          addToLog({
+            name: name,
+            source: "Barcode",
+            ...nutrients
+          });
+
+          scanStatus.textContent = `Added "${name}" from barcode to log.`;
+        })
+        .catch(err => {
+          console.error(err);
+          scanStatus.textContent = "Error looking up barcode.";
+        });
+    }
+
+    // ========= LOG + TOTALS =========
+    function addToLog(entry) {
+      log.push(entry);
+      localStorage.setItem(LOG_KEY, JSON.stringify(log));
+      updateTotals();
+    }
+
+    function updateTotals() {
+      let c = 0, p = 0, cb = 0, f = 0;
+      const logDiv = document.getElementById("log");
+      logDiv.innerHTML = "";
+
+      log.forEach((n, idx) => {
+        const entry = document.createElement("div");
+        entry.className = "log-entry";
+        entry.innerHTML = `
+          <strong>${n.name || "Item " + (idx + 1)}</strong><br/>
+          <span class="pill">${(n.calories || 0).toFixed(0)} kcal</span>
+          <span class="pill">P ${(n.protein || 0).toFixed(1)} g</span>
+          <span class="pill">C ${(n.carbs || 0).toFixed(1)} g</span>
+          <span class="pill">F ${(n.fat || 0).toFixed(1)} g</span>
+          <div class="status">${n.source || "Manual"}</div>
+        `;
+        logDiv.appendChild(entry);
+
+        c += +n.calories || 0;
+        p += +n.protein || 0;
+        cb += +n.carbs || 0;
+        f += +n.fat || 0;
+      });
+
+      document.getElementById("tcal").textContent = c.toFixed(0);
+      document.getElementById("tpro").textContent = p.toFixed(1);
+      document.getElementById("tcarb").textContent = cb.toFixed(1);
+      document.getElementById("tfat").textContent = f.toFixed(1);
+
+      const summary = document.getElementById("targetSummary");
+      if (targetCalories > 0) {
+        const diff = targetCalories - c;
+        if (diff >= 0) {
+          summary.innerHTML =
+            `<span class="target-ok">${diff.toFixed(0)} kcal remaining</span> to hit your target.`;
+        } else {
+          summary.innerHTML =
+            `<span class="target-over">${Math.abs(diff).toFixed(0)} kcal over</span> your target.`;
+        }
+      } else {
+        summary.textContent = "Set a daily target to see how you're tracking.";
+      }
+    }
+  </script>
+</body>
+</html>
